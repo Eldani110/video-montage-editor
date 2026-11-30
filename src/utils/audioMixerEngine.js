@@ -289,18 +289,33 @@ class AudioMixerEngine {
 
         // 0. Ultra-fast backend audio extraction for video formats:
         // Serves lightweight extracted audio (~1 MB) in ~20ms instead of 400+ MB video
-        if (isVideoFormat && (asset.diskPath || asset.name)) {
+        let effectiveDiskPath = asset.diskPath || null;
+        if (!effectiveDiskPath && typeof asset.url === 'string' && asset.url.includes('path=')) {
           try {
-            const audioUrl = `/media-library/audio?path=${encodeURIComponent(asset.diskPath || asset.name)}`;
+            effectiveDiskPath = new URL(asset.url, 'http://localhost').searchParams.get('path');
+          } catch {}
+        }
+        if (!effectiveDiskPath && typeof asset.previewUrl === 'string' && asset.previewUrl.includes('path=')) {
+          try {
+            effectiveDiskPath = new URL(asset.previewUrl, 'http://localhost').searchParams.get('path');
+          } catch {}
+        }
+
+        if (isVideoFormat && (effectiveDiskPath || asset.name)) {
+          try {
+            const audioUrl = `/media-library/audio?path=${encodeURIComponent(effectiveDiskPath || asset.name)}`;
             const res = await fetch(audioUrl);
             if (res.ok) {
-              const audioData = await res.arrayBuffer();
-              // Guard: If response is a full video container (>25MB), reject to prevent browser lockup
-              if (audioData && audioData.byteLength > 100 && audioData.byteLength <= MAX_AUDIO_BYTES) {
-                const audioBuffer = await ctx.decodeAudioData(audioData);
-                if (audioBuffer) {
-                  this.bufferCache.set(asset.id, audioBuffer);
-                  return audioBuffer;
+              const contentType = res.headers.get('content-type') || '';
+              if (!contentType.includes('application/json') && !contentType.includes('text/html')) {
+                const audioData = await res.arrayBuffer();
+                // Guard: If response is a full video container (>25MB), reject to prevent browser lockup
+                if (audioData && audioData.byteLength > 100 && audioData.byteLength <= MAX_AUDIO_BYTES) {
+                  const audioBuffer = await ctx.decodeAudioData(audioData);
+                  if (audioBuffer) {
+                    this.bufferCache.set(asset.id, audioBuffer);
+                    return audioBuffer;
+                  }
                 }
               }
             }
@@ -309,9 +324,9 @@ class AudioMixerEngine {
           }
         }
 
-        // If this is a video asset and the server could not provide an extracted audio track,
+        // If this is a heavy video asset (>25MB) and the server could not provide an extracted audio track,
         // DO NOT download hundreds of megabytes of raw video container into WebAudio memory!
-        if (isVideoFormat) {
+        if (isVideoFormat && asset.size && asset.size > MAX_AUDIO_BYTES) {
           this.bufferCache.set(asset.id, null);
           return null;
         }

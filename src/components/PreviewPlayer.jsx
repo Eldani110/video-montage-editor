@@ -177,36 +177,15 @@ const VideoTrackLayer = React.memo(function VideoTrackLayer({
     };
   }, [isPrimary, isPlaying, isScrubbing, isPrewarming, isOutgoing, clip?.id]);
 
-  // Engine handle: lets the master loop (every frame) drive play / pause / mute / drift for this
-  // element imperatively, independent of React's throttled render cadence.
-  const baseMuted = !!(audioSettings.isMuted || clip.muted);
-  useEffect(() => {
-    if (!handlesRef) return undefined;
-    handlesRef.current.set(clip.id, {
-      videoRef,
-      clip,
-      baseMuted,
-      state: engineStateRef.current,
-      performSeek
-    });
-    return () => { handlesRef.current.delete(clip.id); };
-  }, [handlesRef, clip, baseMuted]);
-
-  // Sync volume & mute natively on the video element. While playing, the engine re-evaluates
-  // `muted` every frame (active window + seeking); this sets the correct baseline otherwise.
-  const isPastClipEnd = currentTime >= (clip.startTime + clip.duration);
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-    video.muted = isPrewarming || isOutgoing || isPastClipEnd || video.seeking || baseMuted;
-    const clipVolume = clip.volume !== undefined ? clip.volume : 1.0;
-    video.volume = Math.max(0, Math.min(1, (audioSettings.volume ?? 1.0) * Math.min(1, clipVolume)));
-  }, [baseMuted, audioSettings.volume, isPrewarming, isOutgoing, isPastClipEnd, clip.volume]);
-
   // Safe play/pause helpers to prevent Promise cancellation / AbortError
   const safePlay = () => {
     const video = videoRef.current;
-    if (!video || isPrewarming) return;
+    if (!video) return;
+    const liveT = (typeof window !== 'undefined' && typeof window.__montageCurrentTime === 'number')
+      ? window.__montageCurrentTime
+      : currentTime;
+    const isInsideClipWindow = liveT >= (clip.startTime - 0.02) && liveT < (clip.startTime + clip.duration);
+    if (isPrewarming && !isInsideClipWindow) return;
 
     if (video.paused && !playPromiseRef.current) {
       try {
@@ -216,13 +195,13 @@ const VideoTrackLayer = React.memo(function VideoTrackLayer({
           p.then(() => {
             startupTimeRef.current = performance.now();
             setHasFrameReady(true);
-          }).catch((err) => {
+          }).catch(() => {
             // Silently ignore expected aborts during rapid seeks/pause
           }).finally(() => {
             playPromiseRef.current = null;
           });
         }
-      } catch (err) {
+      } catch {
         // Silently catch
       }
     }
@@ -244,6 +223,34 @@ const VideoTrackLayer = React.memo(function VideoTrackLayer({
       }
     }
   };
+
+  // Engine handle: lets the master loop (every frame) drive play / pause / mute / drift for this
+  // element imperatively, independent of React's throttled render cadence.
+  const baseMuted = !!(audioSettings.isMuted || clip.muted);
+  useEffect(() => {
+    if (!handlesRef) return undefined;
+    handlesRef.current.set(clip.id, {
+      videoRef,
+      clip,
+      baseMuted,
+      state: engineStateRef.current,
+      performSeek,
+      safePlay,
+      safePause
+    });
+    return () => { handlesRef.current.delete(clip.id); };
+  });
+
+  // Sync volume & mute natively on the video element. While playing, the engine re-evaluates
+  // `muted` every frame (active window + seeking); this sets the correct baseline otherwise.
+  const isPastClipEnd = currentTime >= (clip.startTime + clip.duration);
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.muted = isPrewarming || isOutgoing || isPastClipEnd || video.seeking || baseMuted;
+    const clipVolume = clip.volume !== undefined ? clip.volume : 1.0;
+    video.volume = Math.max(0, Math.min(1, (audioSettings.volume ?? 1.0) * Math.min(1, clipVolume)));
+  }, [baseMuted, audioSettings.volume, isPrewarming, isOutgoing, isPastClipEnd, clip.volume]);
 
   // Safe cleanup on unmount
   useEffect(() => {
@@ -305,6 +312,8 @@ const VideoTrackLayer = React.memo(function VideoTrackLayer({
       pendingSeekTargetRef.current = null;
       if (Math.abs(video.currentTime - target) > 0.02) {
         performSeek(target, isFast);
+      } else {
+        isSeekingRef.current = false;
       }
       if (video.readyState >= 2) {
         setHasFrameReady(true);
@@ -337,22 +346,12 @@ const VideoTrackLayer = React.memo(function VideoTrackLayer({
       }
     };
 
-    const handleNativePause = () => {
-      if (isPrimary && isPlaying && !isSeekingRef.current && !isPrewarming && !isOutgoing) {
-        const isActuallyScrubbing = isScrubbing || window.isTimelineScrubbing;
-        if (!isActuallyScrubbing && video.ended && onNativePause) {
-          onNativePause();
-        }
-      }
-    };
-
     video.addEventListener('loadedmetadata', handleLoadedMetadata);
     video.addEventListener('seeked', handleSeeked);
     video.addEventListener('canplay', handleFrameReady);
     video.addEventListener('loadeddata', handleFrameReady);
     video.addEventListener('playing', handleFrameReady);
     video.addEventListener('timeupdate', handleFrameReady);
-    video.addEventListener('pause', handleNativePause);
 
     if (video.readyState >= 2) {
       setHasFrameReady(true);
@@ -365,9 +364,8 @@ const VideoTrackLayer = React.memo(function VideoTrackLayer({
       video.removeEventListener('loadeddata', handleFrameReady);
       video.removeEventListener('playing', handleFrameReady);
       video.removeEventListener('timeupdate', handleFrameReady);
-      video.removeEventListener('pause', handleNativePause);
     };
-  }, [isPlaying, isScrubbing, isPrewarming, isOutgoing, isPrimary, onNativePause]);
+  }, [isPlaying, isScrubbing, isPrewarming, isOutgoing, isPrimary]);
 
   const wasScrubbingRef = useRef(false);
 
@@ -376,6 +374,7 @@ const VideoTrackLayer = React.memo(function VideoTrackLayer({
     const video = videoRef.current;
     if (!video) return;
 
+    let readyCleanup = null;
     const isActuallyScrubbing = isScrubbing || window.isTimelineScrubbing;
     if (isPlaying && !isActuallyScrubbing && !isPrewarming && !isOutgoing) {
       startupTimeRef.current = performance.now();
@@ -392,15 +391,28 @@ const VideoTrackLayer = React.memo(function VideoTrackLayer({
           safePlay();
         }
       } else {
+        let handled = false;
         const handleReady = () => {
+          if (handled) return;
+          handled = true;
+          video.removeEventListener('canplay', handleReady);
+          video.removeEventListener('loadeddata', handleReady);
           setHasFrameReady(true);
           if (isPlaying && !isScrubbing && !window.isTimelineScrubbing && !isPrewarming && !isOutgoing) {
-            try { video.currentTime = targetOffset; } catch { }
-            safePlay();
+            if (Math.abs(video.currentTime - targetOffset) > 0.05) {
+              performSeek(targetOffset);
+            }
+            if (!video.seeking) {
+              safePlay();
+            }
           }
         };
-        video.addEventListener('canplay', handleReady, { once: true });
-        video.addEventListener('loadeddata', handleReady, { once: true });
+        video.addEventListener('canplay', handleReady);
+        video.addEventListener('loadeddata', handleReady);
+        readyCleanup = () => {
+          video.removeEventListener('canplay', handleReady);
+          video.removeEventListener('loadeddata', handleReady);
+        };
       }
     } else {
       safePause();
@@ -408,6 +420,10 @@ const VideoTrackLayer = React.memo(function VideoTrackLayer({
         video.playbackRate = 1.0;
       }
     }
+
+    return () => {
+      if (readyCleanup) readyCleanup();
+    };
   }, [isPlaying, isScrubbing, isPrewarming, isOutgoing]);
 
   // Handle Scrubbing / Seeking (both while playing and paused)
@@ -917,6 +933,7 @@ export function PreviewPlayer({
   const lastAudioUpdateRef = useRef(0);
   const primaryVideoElementRef = useRef(null);
   const primaryVideoClipRef = useRef(null);
+  const videoHandlesRef = useRef(new Map());
   const [isLooping, setIsLooping] = useState(false);
   const [playbackSpeed, setPlaybackSpeed] = useState(1.0);
   const [stageDimensions, setStageDimensions] = useState({ width: 640, height: 360 });
@@ -1161,7 +1178,16 @@ export function PreviewPlayer({
     setIsPlaying(false);
   }, [setIsPlaying]);
 
-  const duration = project.settings?.duration || 20;
+  const duration = useMemo(() => {
+    let maxClipEnd = Number(project.settings?.duration) || 20;
+    for (const tr of (project.tracks || [])) {
+      for (const c of (tr.clips || [])) {
+        const end = (Number(c.startTime) || 0) + (Number(c.duration) || 0);
+        if (end > maxClipEnd) maxClipEnd = end;
+      }
+    }
+    return maxClipEnd;
+  }, [project.settings?.duration, project.tracks]);
   const aspectRatio = project.settings?.aspectRatio || '16:9';
 
   const activeScene = useMemo(() => {
@@ -1509,7 +1535,16 @@ export function PreviewPlayer({
   // Synchronize audio mixer with transport state (Play / Pause)
   useEffect(() => {
     if (isPlaying && !isScrubbing) {
-      audioMixer.play(currentTime, project);
+      let startAt = (lastExpectedTimeRef.current !== null && !isNaN(lastExpectedTimeRef.current))
+        ? lastExpectedTimeRef.current
+        : currentTime;
+      if (startAt >= duration - 0.05) {
+        startAt = 0;
+        lastExpectedTimeRef.current = 0;
+        window.__montageCurrentTime = 0;
+        setCurrentTime(0);
+      }
+      audioMixer.play(startAt, project);
     } else {
       audioMixer.pause();
     }
@@ -1547,15 +1582,6 @@ export function PreviewPlayer({
     return () => window.removeEventListener('montage-user-seek', handleUserSeek);
   }, [executeSeek]);
 
-  // Synchronize audio mixer with transport state (Play / Pause)
-  useEffect(() => {
-    if (isPlaying && !isScrubbing) {
-      audioMixer.play(currentTime, project);
-    } else {
-      audioMixer.pause();
-    }
-  }, [isPlaying, isScrubbing]);
-
   // When paused or scrubbing, keep audio mixer synchronized with exact playhead position
   useEffect(() => {
     if (!isPlaying || isScrubbing) {
@@ -1577,75 +1603,101 @@ export function PreviewPlayer({
     lastTimeRef.current = performance.now();
     lastReactUpdateRef.current = performance.now();
 
+    // Imperatively drives all mounted <video> elements on every animation frame,
+    // guaranteeing instant startup at clip cuts even when React re-renders are throttled.
+    const driveVideoElements = (t, now) => {
+      for (const handle of videoHandlesRef.current.values()) {
+        const video = handle.videoRef?.current;
+        const clip = handle.clip;
+        if (!video || !clip) continue;
+
+        const clipStart = Number(clip.startTime) || 0;
+        const clipEnd = clipStart + (Number(clip.duration) || 0);
+        const isActiveNow = t >= clipStart && t < clipEnd;
+
+        if (isActiveNow) {
+          const shouldMute = Boolean(handle.baseMuted || video.seeking);
+          if (video.muted !== shouldMute) {
+            video.muted = shouldMute;
+          }
+
+          const clipBaseRate = Number(clip.playbackRate) || 1.0;
+          const targetRate = clipBaseRate * playbackSpeed;
+          const clipElapsed = Math.max(0, t - clipStart);
+          const rawExpectedVidTime = clipElapsed * clipBaseRate + (Number(clip.sourceStart) || 0);
+          const vidDur = (video.duration && !isNaN(video.duration) && video.duration > 0) ? video.duration : 0;
+          const expectedVidTime = vidDur > 0
+            ? Math.max(0, Math.min(vidDur - 0.005, rawExpectedVidTime))
+            : Math.max(0, rawExpectedVidTime);
+          const isAtMediaEof = video.ended || (vidDur > 0 && rawExpectedVidTime >= vidDur - 0.03);
+
+          if (video.readyState >= 1 && !video.seeking && !isAtMediaEof) {
+            const drift = video.currentTime - expectedVidTime;
+            if (Math.abs(drift) > 0.35 && (now - (handle.state?.lastSeek || 0)) > 250) {
+              if (handle.state) handle.state.lastSeek = now;
+              try { video.currentTime = expectedVidTime; } catch (_) {}
+            } else if (!video.paused) {
+              if (drift < -0.045) {
+                video.playbackRate = targetRate * 1.06;
+              } else if (drift > 0.045) {
+                video.playbackRate = targetRate * 0.94;
+              } else if (Math.abs(video.playbackRate - targetRate) > 0.01) {
+                video.playbackRate = targetRate;
+              }
+            }
+          }
+
+          if (video.paused && !video.seeking && video.readyState >= 2 && !isAtMediaEof) {
+            if (Math.abs(video.playbackRate - targetRate) > 0.01) {
+              try { video.playbackRate = targetRate; } catch (_) {}
+            }
+            if (handle.safePlay) {
+              handle.safePlay();
+            }
+          }
+        } else {
+          if (!video.muted) {
+            video.muted = true;
+          }
+          if (!video.paused && handle.safePause) {
+            handle.safePause();
+          }
+        }
+      }
+    };
+
     const masterLoop = (now) => {
       const last = lastTimeRef.current || now;
       const dt = Math.min(0.05, Math.max(0, (now - last) / 1000)) * playbackSpeed;
       lastTimeRef.current = now;
 
-      const primaryVid = primaryVideoElementRef.current;
-      const primaryClip = primaryVideoClipRef.current;
-      const hasAudio = audioMixer.hasActiveAudio();
+      const prevT = (lastExpectedTimeRef.current !== null && !isNaN(lastExpectedTimeRef.current))
+        ? lastExpectedTimeRef.current
+        : 0;
+      const wallT = prevT + dt;
 
-      let t;
+      let t = wallT;
 
-      // 1. Hardware audio DAC clock ground truth:
-      // Web Audio API runs sample-accurate and uninterrupted across cuts
-      if (hasAudio) {
+      // 1. Hardware audio DAC clock ground truth when active at 1.0x speed
+      // Verified to be actively advancing so a suspended/loading AudioContext can never stall the timeline
+      if (audioMixer.hasActiveAudio() && playbackSpeed === 1.0) {
         const audioTimeline = audioMixer.getHardwareTimelineTime();
-        if (audioTimeline !== null && !isNaN(audioTimeline) && audioTimeline >= 0) {
+        if (
+          audioTimeline !== null &&
+          !isNaN(audioTimeline) &&
+          audioTimeline > prevT &&
+          Math.abs(audioTimeline - wallT) < 0.25
+        ) {
           t = audioTimeline;
+        } else {
+          audioMixer.syncClock(wallT);
         }
+      } else if (audioMixer.isPlaying) {
+        audioMixer.syncClock(wallT);
       }
 
-      // 2. Direct hardware video clock synchronization:
-      // Used when no active audio DAC or as secondary clock.
-      if (t === undefined && primaryVid && primaryClip) {
-        if (!primaryVid.paused && !primaryVid.seeking && primaryVid.readyState >= 2) {
-          const videoTimeline = (primaryVid.currentTime - (primaryClip.sourceStart || 0)) / (primaryClip.playbackRate || 1) + primaryClip.startTime;
-          const prevExpected = (lastExpectedTimeRef.current !== null && !isNaN(lastExpectedTimeRef.current)) ? lastExpectedTimeRef.current : primaryClip.startTime;
-          if (!isNaN(videoTimeline) && videoTimeline >= 0) {
-            if (Math.abs(videoTimeline - prevExpected) < 0.35 || Math.abs(prevExpected - primaryClip.startTime) < 0.15) {
-              t = videoTimeline;
-            }
-          }
-        }
-      }
-
-      // 3. Fallback monotonic software clock ONLY for empty gaps, text, or image clips
-      if (t === undefined) {
-        const prevT = (lastExpectedTimeRef.current !== null && !isNaN(lastExpectedTimeRef.current)) ? lastExpectedTimeRef.current : 0;
-        t = prevT + dt;
-      }
-
-      // Strictly monotonic during continuous forward playback: cannot jump backward!
-      if (lastExpectedTimeRef.current !== null && !isNaN(lastExpectedTimeRef.current)) {
-        t = Math.max(lastExpectedTimeRef.current, t);
-      }
-
-      // 4. Dynamic hardware drift correction: keep video tightly synchronized to master clock
-      if (primaryVid && primaryClip && !primaryVid.seeking && primaryVid.readyState >= 2) {
-        const clipElapsed = t - primaryClip.startTime;
-        if (clipElapsed >= 0 && clipElapsed <= primaryClip.duration) {
-          const expectedVidTime = clipElapsed * (primaryClip.playbackRate || 1) + (primaryClip.sourceStart || 0);
-          const drift = primaryVid.currentTime - expectedVidTime;
-
-          if (Math.abs(drift) > 0.40) {
-            // Large desync (e.g. following a system hitch or keyframe delay): snap video directly
-            try { primaryVid.currentTime = expectedVidTime; } catch (_) {}
-          } else if (drift < -0.04) {
-            // Video is slightly lagging behind master clock: gently accelerate (1.08x) to catch up
-            primaryVid.playbackRate = playbackSpeed * 1.08;
-          } else if (drift > 0.04) {
-            // Video is slightly ahead of master clock: gently decelerate (0.92x) to allow clock to catch up
-            primaryVid.playbackRate = playbackSpeed * 0.92;
-          } else {
-            // In tight lockstep (< 40ms): standard playback speed
-            if (primaryVid.playbackRate !== playbackSpeed) {
-              primaryVid.playbackRate = playbackSpeed;
-            }
-          }
-        }
-      }
+      // Strictly monotonic during continuous forward playback
+      t = Math.max(prevT, t);
 
       if (t >= duration) {
         if (isLooping) {
@@ -1665,18 +1717,34 @@ export function PreviewPlayer({
         }
       } else {
         lastExpectedTimeRef.current = t;
+        window.__montageCurrentTime = t;
+
+        // Drive all active, pre-warming, and outgoing video elements every frame
+        driveVideoElements(t, now);
+
         if (!lastAudioUpdateRef.current || (now - lastAudioUpdateRef.current) >= 40) {
           lastAudioUpdateRef.current = now;
           audioMixer.update(t, project);
         }
 
         // Broadcast high-precision hardware tick to timeline playhead (zero React overhead)
-        window.__montageCurrentTime = t;
         window.dispatchEvent(new CustomEvent('montage-playback-tick', { detail: { time: t } }));
 
-        // Detect cut boundary crossing for instantaneous React tree update
-        const crossedCut = primaryClip && t >= (primaryClip.startTime + primaryClip.duration);
-        if (crossedCut || (now - lastReactUpdateRef.current) >= 50) {
+        // Detect any clip start/end or prewarm boundary crossing across all video tracks for immediate React update
+        const crossedCut = videoTracks.some(tr =>
+          (tr.clips || []).some(c => {
+            const cStart = Number(c.startTime) || 0;
+            const cEnd = cStart + (Number(c.duration) || 0);
+            const cPrewarm = Math.max(0, cStart - LOOKAHEAD_WINDOW);
+            return (
+              (prevT < cStart && t >= cStart) ||
+              (prevT < cEnd && t >= cEnd) ||
+              (prevT < cPrewarm && t >= cPrewarm)
+            );
+          })
+        );
+
+        if (crossedCut || (now - lastReactUpdateRef.current) >= 45) {
           lastReactUpdateRef.current = now;
           setCurrentTime(t);
         }
@@ -1690,7 +1758,7 @@ export function PreviewPlayer({
     return () => {
       if (fallbackRafRef.current) cancelAnimationFrame(fallbackRafRef.current);
     };
-  }, [isPlaying, isScrubbing, duration, isLooping, setCurrentTime, setIsPlaying, project, playbackSpeed]);
+  }, [isPlaying, isScrubbing, duration, isLooping, setCurrentTime, setIsPlaying, project, playbackSpeed, videoTracks]);
 
   // Synchronize exact playhead ONLY when transitioning from playing to paused
   const prevIsPlayingRef = useRef(isPlaying);
@@ -2061,6 +2129,7 @@ export function PreviewPlayer({
                             onRegisterPrimaryVideo={handleRegisterPrimaryVideo}
                             onUnregisterPrimaryVideo={handleUnregisterPrimaryVideo}
                             onNativePause={handleNativePause}
+                            handlesRef={videoHandlesRef}
                           />
                         );
                       } else {
