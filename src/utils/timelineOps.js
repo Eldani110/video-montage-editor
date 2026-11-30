@@ -78,7 +78,7 @@ export function addAssetToTimeline(project, asset, targetTrackId = null, preferr
           const gapDur = Number((gapEnd - gapStart).toFixed(2));
           if (Math.abs(gapStart - startTime) < 1.5 || (startTime >= gapStart - 0.1 && startTime <= gapEnd + 0.1)) {
             startTime = gapStart;
-            duration = gapDur;
+            duration = Number(Math.min(duration, gapDur).toFixed(2));
             targetTrackId = primaryVideoTrack.id;
             break;
           }
@@ -392,9 +392,8 @@ export function normalizeProject(raw) {
       fps: 30,
       ...(p.settings || {})
     },
-    tracks: rawTracks.map(t => ({
-      ...t,
-      clips: Array.isArray(t.clips)
+    tracks: rawTracks.map(t => {
+      const normalizedClips = Array.isArray(t.clips)
         ? t.clips.map(c => {
           if (t.type === 'video' && !c.isGraphic && assetTypeById.get(c.assetId) !== 'image') {
             if (c.linkedClipId || c.audioSeparated || hasAnyAudioClips) {
@@ -408,8 +407,40 @@ export function normalizeProject(raw) {
           }
           return c;
         })
-        : []
-    })),
+        : [];
+
+      // Prevent same-track B-roll/scene clip overlaps (e.g. a clip accidentally stretched to fill a huge gap
+      // and hiding all subsequent scenes [E2], [E3], [E4]... underneath it on the same video track).
+      if (t.type === 'video' && normalizedClips.length > 1) {
+        const sorted = [...normalizedClips].sort((a, b) => (Number(a.startTime) || 0) - (Number(b.startTime) || 0));
+        const healedClips = sorted.map((clip, idx) => {
+          if (clip.isGraphic) return clip;
+          const isSceneOrBroll = Boolean(clip.isBroll || clip.sceneId || clip.sceneNumber || /^\[E\s*\d+\]/i.test(clip.name || ''));
+          if (!isSceneOrBroll) return clip;
+          const nextClip = sorted.slice(idx + 1).find(nc => !nc.isGraphic && (Number(nc.startTime) || 0) > (Number(clip.startTime) || 0) + 0.05);
+          if (nextClip) {
+            const cStart = Number(clip.startTime) || 0;
+            const cDur = Number(clip.duration) || 0;
+            const nextStart = Number(nextClip.startTime) || 0;
+            if (cStart + cDur > nextStart + 0.05) {
+              const trimmedDur = Number(Math.max(0.1, nextStart - cStart).toFixed(2));
+              return {
+                ...clip,
+                duration: trimmedDur,
+                sourceEnd: clip.sourceEnd ? Math.min(clip.sourceEnd, (Number(clip.sourceStart) || 0) + trimmedDur) : clip.sourceEnd
+              };
+            }
+          }
+          return clip;
+        });
+        return { ...t, clips: healedClips };
+      }
+
+      return {
+        ...t,
+        clips: normalizedClips
+      };
+    }),
     assets: rawAssets.map(a => {
       if (!a || typeof a !== 'object') return a;
       const isValidBlob = typeof Blob !== 'undefined' && a.file instanceof Blob && a.file.size > 0;

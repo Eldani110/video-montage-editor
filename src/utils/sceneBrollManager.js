@@ -202,16 +202,23 @@ export async function assignStockMediaToScene({
     targetTrack = res.brollTrack;
   }
 
-  // Snug gap fitting: if targetTrack has an empty gap matching clipStartTime, snap to it!
+  // Snug gap fitting: only snap/trim small micro-gaps (< 0.35s) or prevent overflowing into the next clip.
+  // NEVER stretch a short scene clip (e.g. 3.5s) to fill a huge multi-scene empty gap (e.g. 66.3s)!
   const sortedTargetClips = [...(targetTrack.clips || [])].sort((a, b) => a.startTime - b.startTime);
   if (sortedTargetClips.length > 0) {
     if (sortedTargetClips[0].startTime > 0.08) {
       const gapStart = 0;
       const gapEnd = Number(sortedTargetClips[0].startTime.toFixed(2));
+      const gapDur = Number((gapEnd - gapStart).toFixed(2));
       const overlaps = Math.max(0, Math.min(gapEnd, clipStartTime + clipDuration) - Math.max(gapStart, clipStartTime));
-      if (Math.abs(gapStart - clipStartTime) < 1.0 || overlaps > 0.1 || (clipStartTime >= gapStart - 0.1 && clipStartTime <= gapEnd + 0.1)) {
-        clipStartTime = gapStart;
-        clipDuration = Number((gapEnd - gapStart).toFixed(2));
+      if (Math.abs(gapStart - clipStartTime) < 0.25 || (overlaps > 0.1 && clipStartTime < gapEnd)) {
+        if (Math.abs(gapStart - clipStartTime) < 0.25) {
+          clipStartTime = gapStart;
+        }
+        const availDur = Number(Math.max(0.25, gapEnd - clipStartTime).toFixed(2));
+        if (availDur < clipDuration || Math.abs(availDur - clipDuration) < 0.35) {
+          clipDuration = availDur;
+        }
       }
     }
     let pEnd = sortedTargetClips[0].startTime + sortedTargetClips[0].duration;
@@ -221,9 +228,14 @@ export async function assignStockMediaToScene({
         const gapStart = Number(pEnd.toFixed(2));
         const gapEnd = Number(c.startTime.toFixed(2));
         const overlaps = Math.max(0, Math.min(gapEnd, clipStartTime + clipDuration) - Math.max(gapStart, clipStartTime));
-        if (Math.abs(gapStart - clipStartTime) < 1.0 || overlaps > 0.1 || (clipStartTime >= gapStart - 0.1 && clipStartTime <= gapEnd + 0.1)) {
-          clipStartTime = gapStart;
-          clipDuration = Number((gapEnd - gapStart).toFixed(2));
+        if (Math.abs(gapStart - clipStartTime) < 0.25 || (overlaps > 0.1 && clipStartTime >= gapStart - 0.1 && clipStartTime < gapEnd)) {
+          if (Math.abs(gapStart - clipStartTime) < 0.25) {
+            clipStartTime = gapStart;
+          }
+          const availDur = Number(Math.max(0.25, gapEnd - clipStartTime).toFixed(2));
+          if (availDur < clipDuration || Math.abs(availDur - clipDuration) < 0.35) {
+            clipDuration = availDur;
+          }
           break;
         }
       }
@@ -279,13 +291,29 @@ export async function assignStockMediaToScene({
   };
 
   // Add clip to the target track, replacing ONLY prior clip for this specific scene!
-  // All other clips (before, after, and on other tracks) remain 100% untouched!
+  // Also trim any preceding clip on the same track that would otherwise overlap underneath this scene.
   tracks = tracks.map(t => {
     if (t.id === targetTrack.id) {
-      const filteredClips = (t.clips || []).filter(c => !isMatchingSceneClip(c));
+      const filteredClips = (t.clips || [])
+        .filter(c => !isMatchingSceneClip(c))
+        .map(c => {
+          const cStart = Number(c.startTime) || 0;
+          const cDur = Number(c.duration) || 0;
+          if (!c.isGraphic && cStart < brollClip.startTime - 0.02 && (cStart + cDur) > brollClip.startTime + 0.02) {
+            const trimmedDur = Number(Math.max(0.1, brollClip.startTime - cStart).toFixed(2));
+            return { ...c, duration: trimmedDur };
+          }
+          return c;
+        });
+      const nextAfterBroll = filteredClips
+        .filter(c => !c.isGraphic && (Number(c.startTime) || 0) > brollClip.startTime + 0.05)
+        .sort((a, b) => a.startTime - b.startTime)[0];
+      const safeBrollClip = (nextAfterBroll && (brollClip.startTime + brollClip.duration) > nextAfterBroll.startTime + 0.02)
+        ? { ...brollClip, duration: Number(Math.max(0.1, nextAfterBroll.startTime - brollClip.startTime).toFixed(2)) }
+        : brollClip;
       return {
         ...t,
-        clips: [...filteredClips, brollClip].sort((a, b) => a.startTime - b.startTime)
+        clips: [...filteredClips, safeBrollClip].sort((a, b) => a.startTime - b.startTime)
       };
     }
     if (t.type === 'scene') {

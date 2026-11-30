@@ -1365,8 +1365,16 @@ export function PreviewPlayer({
       // Sort track clips by startTime
       const sortedTrackClips = [...trackClips].sort((a, b) => a.startTime - b.startTime);
 
-      // 1. Find the main active clip currently playing at currentTime
-      const activeClip = sortedTrackClips.find(c => currentTime >= c.startTime && currentTime < (c.startTime + c.duration));
+      // 1. Find the main active clip currently playing at currentTime.
+      // If two clips ever overlap on the same track, pick the latest-starting clip (matching Timeline visual stacking).
+      let activeClip = null;
+      for (let i = sortedTrackClips.length - 1; i >= 0; i--) {
+        const c = sortedTrackClips[i];
+        if (currentTime >= c.startTime && currentTime < (c.startTime + c.duration)) {
+          activeClip = c;
+          break;
+        }
+      }
 
       // 2. Outgoing clip retention for cross-cut transition (retains previous clip for 80ms to prevent any black gap)
       let outgoingClip = null;
@@ -1376,6 +1384,15 @@ export function PreviewPlayer({
           const end = c.startTime + c.duration;
           return currentTime >= end && currentTime <= (end + GRACE_PERIOD);
         });
+        if (!outgoingClip && activeClip && (currentTime - activeClip.startTime) <= GRACE_PERIOD) {
+          const activeIdx = sortedTrackClips.findIndex(c => c.id === activeClip.id);
+          if (activeIdx > 0) {
+            const prevClip = sortedTrackClips[activeIdx - 1];
+            if (prevClip && prevClip.startTime < activeClip.startTime && (prevClip.startTime + prevClip.duration) >= (activeClip.startTime - 0.05)) {
+              outgoingClip = prevClip;
+            }
+          }
+        }
       }
 
       // 3. Lookahead pre-warming: exactly ONE upcoming clip per track within 0.6s
@@ -1606,6 +1623,21 @@ export function PreviewPlayer({
     // Imperatively drives all mounted <video> elements on every animation frame,
     // guaranteeing instant startup at clip cuts even when React re-renders are throttled.
     const driveVideoElements = (t, now) => {
+      // Determine which clip is currently topmost/active on each video track at timestamp t
+      const activeClipIdByTrack = new Map();
+      for (const tr of videoTracks) {
+        const sorted = [...(tr.clips || [])].sort((a, b) => (Number(a.startTime) || 0) - (Number(b.startTime) || 0));
+        for (let i = sorted.length - 1; i >= 0; i--) {
+          const c = sorted[i];
+          const cStart = Number(c.startTime) || 0;
+          const cEnd = cStart + (Number(c.duration) || 0);
+          if (t >= cStart && t < cEnd) {
+            activeClipIdByTrack.set(tr.id, c.id);
+            break;
+          }
+        }
+      }
+
       for (const handle of videoHandlesRef.current.values()) {
         const video = handle.videoRef?.current;
         const clip = handle.clip;
@@ -1613,7 +1645,9 @@ export function PreviewPlayer({
 
         const clipStart = Number(clip.startTime) || 0;
         const clipEnd = clipStart + (Number(clip.duration) || 0);
-        const isActiveNow = t >= clipStart && t < clipEnd;
+        const trackTopClipId = clip.trackId ? activeClipIdByTrack.get(clip.trackId) : null;
+        const isSupersededOnTrack = Boolean(trackTopClipId && trackTopClipId !== clip.id);
+        const isActiveNow = t >= clipStart && t < clipEnd && !isSupersededOnTrack;
 
         if (isActiveNow) {
           const shouldMute = Boolean(handle.baseMuted || video.seeking);

@@ -749,7 +749,9 @@ export async function renderExportFrameAsync(canvas, time, project, preloadedMed
   // STEP 1: Quick evaluation - Which visual clips actually have real media content right now?
   const activeMediaClips = [];
   for (const track of videoTracks) {
-    for (const clip of (track.clips || [])) {
+    const sortedClips = [...(track.clips || [])].sort((a, b) => (Number(a.startTime) || 0) - (Number(b.startTime) || 0));
+    let topmostMediaClip = null;
+    for (const clip of sortedClips) {
       const clipStart = clip.startTime;
       const clipEnd = clip.startTime + clip.duration;
       if (time >= clipStart && time < clipEnd) {
@@ -757,9 +759,14 @@ export async function renderExportFrameAsync(canvas, time, project, preloadedMed
           activeMediaClips.push({ type: 'graphic', clip, track });
           continue;
         }
-        const asset = assetsMap.get(clip.assetId);
-        if (!asset) continue;
-
+        topmostMediaClip = clip;
+      }
+    }
+    if (topmostMediaClip) {
+      const clip = topmostMediaClip;
+      const clipStart = clip.startTime;
+      const asset = assetsMap.get(clip.assetId);
+      if (asset) {
         if (asset.type === 'video') {
           const webCodecsDecoder = webCodecsDecoders ? webCodecsDecoders.get(asset.id) : null;
           const speed = Number(clip.playbackRate || 1.0);
